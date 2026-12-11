@@ -67,9 +67,56 @@ def answer(llm: Any, instructions: str, item: dict) -> float | None:
     This simple version makes one call. You may change it, e.g. ask for a
     formula and compute it with calc(formula), the provided calculator.
     """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
+    system = instructions + "\n" + ANSWER_FORMAT + """
+You may include a calculator-ready arithmetic expression in the JSON field
+`formula`. Use the table's units exactly. The `answer` field must be the
+unrounded numerical result of that formula. Return JSON only.
+"""
+    reply = ask(llm, system,
                 item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    parsed = parse_json(reply)
+    formula = parsed.get("formula")
+    calculated = calc(formula) if isinstance(formula, str) else None
+    return calculated if calculated is not None else to_float(parsed.get("answer"))
+
+
+def _question_kind(question: str) -> str:
+    """Classify a homework question for diverse optimizer examples."""
+    text = question.lower()
+    if "as a share" in text or "share of" in text:
+        return "share"
+    if "by how much" in text:
+        return "by how much"
+    if "average" in text:
+        return "average"
+    if "ratio" in text:
+        return "ratio"
+    if "growth" in text:
+        return "growth"
+    return "change"
+
+
+def _select_mistakes(rows: list[dict], per_kind: int = 4) -> list[dict]:
+    """Return a bounded, diverse set of wrong rows for the optimizer."""
+    selected: list[dict] = []
+    counts: dict[str, int] = {}
+    for row in rows:
+        if not row.get("correct"):
+            kind = _question_kind(row.get("question", ""))
+            if counts.get(kind, 0) >= per_kind:
+                continue
+            selected.append(row)
+            counts[kind] = counts.get(kind, 0) + 1
+    return selected
+
+
+def _clean_instructions(text: str) -> str:
+    """Remove common formatting wrappers from an optimizer response."""
+    value = str(text or "").strip()
+    if value.startswith("```") and value.endswith("```"):
+        lines = value.splitlines()
+        value = "\n".join(lines[1:-1]).strip()
+    return value
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
@@ -96,9 +143,70 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
     history: one dictionary per round, e.g.
         {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
     """
-    ### YOUR CODE HERE
+    best = INITIAL_INSTRUCTIONS.strip()
+    best_check, _ = score(llm, best, check)
+    baseline_check = best_check
+    print(f"Initial check accuracy: {best_check:g}%", flush=True)
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    stagnant_rounds = 0
+
+    for round_number in range(1, min(max_rounds, MAX_ROUNDS) + 1):
+        if best_check == 100:
+            break
+        _, learn_rows = score(llm, best, learn)
+        wrong = _select_mistakes(learn_rows)
+        if not wrong:
+            break
+
+        examples = "\n\n".join(mistake_text(row) for row in wrong)
+        optimizer_system = (
+            "You improve instructions for a financial-table analyst. "
+            "Infer general rules from the mistakes and correct answers. "
+            "The desk's style is unknown, so do not mention a particular "
+            "company, question id, or hard-coded answer. Preserve useful "
+            "existing rules. Recompute the examples to identify the units, "
+            "sign and denominator that reproduce the desk's numbers. Change "
+            "a rule only when supported by the examples. Keep full precision. "
+            "Return only the complete "
+            "replacement instructions, with no markdown fences or commentary."
+        )
+        optimizer_user = (
+            f"CURRENT INSTRUCTIONS:\n{best}\n\n"
+            f"MISTAKES FROM THE LEARNING SET:\n{examples}\n\n"
+            "Rewrite the instructions so the analyst can answer future "
+            "annual-report table questions using the desk's conventions."
+        )
+        candidate = _clean_instructions(ask(llm_creative, optimizer_system,
+                                            optimizer_user))
+        if not candidate:
+            history.append({"round": round_number,
+                            "baseline_score": baseline_check,
+                            "check_score": None,
+                            "kept": False,
+                            "instructions": best})
+            stagnant_rounds += 1
+            if stagnant_rounds >= 2:
+                break
+            continue
+
+        candidate_check, _ = score(llm, candidate, check)
+        kept = candidate_check >= best_check + 1.0
+        if kept:
+            best, best_check = candidate, candidate_check
+            stagnant_rounds = 0
+        else:
+            stagnant_rounds += 1
+        history.append({"round": round_number,
+                        "baseline_score": baseline_check,
+                        "check_score": candidate_check,
+                        "kept": kept,
+                        "instructions": candidate})
+        print(f"Round {round_number}: check {candidate_check:g}%, "
+              f"kept={kept}, calls={llm.calls()}", flush=True)
+        if stagnant_rounds >= 2:
+            break
+
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
